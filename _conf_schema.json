@@ -300,7 +300,12 @@
           "one-time",
           "OTP",
           "passcode",
-          "sign-in code"
+          "sign-in code",
+          "認証コード",
+          "確認コード",
+          "ワンタイムパスワード",
+          "セキュリティコード",
+          "ログインコード"
         ],
         "condition": {
           "block_verification_codes": true
@@ -406,6 +411,20 @@
         "condition": {
           "notify_on_classify_failure": true
         }
+      },
+      "on_content_refusal": {
+        "description": "模型因内容审核拒绝判断时",
+        "type": "string",
+        "default": "notify",
+        "options": [
+          "notify",
+          "ignore"
+        ],
+        "labels": [
+          "照样通知（标为未分类，写明原因）",
+          "直接忽略（只记日志）"
+        ],
+        "hint": "有些模型服务会因为标题里的敏感词（例如成人、药品相关）拒绝判断。这种情况重试也没用，所以不重试，直接按这里的设置处理。选“照样通知”不会漏掉碰巧含敏感词的重要邮件；选“直接忽略”则不会被这类推广邮件打扰。"
       }
     }
   },

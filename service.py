@@ -371,6 +371,18 @@ class MailService:
                 else:
                     try:
                         d = await core.classify(st, mail, self._post_json, self._provider_chat)
+                    except core.ContentRefusal as e:
+                        # Moderation answers the same every time: decide now, no retries.
+                        notify = st.on_content_refusal == "notify"
+                        self.log.warning(
+                            f"邮件 {mail.key} 被模型服务的内容审核拒绝判断（{sanitize(str(e), 120)}），"
+                            f"按设置{'作为未分类邮件通知' if notify else '直接忽略'}"
+                        )
+                        d = (
+                            Decision("notify", CATEGORY_UNCLASSIFIED, "", "ai-refused")
+                            if notify
+                            else Decision("ignore", reason="ai-refused")
+                        )
                     except LLMError as e:
                         n = retries.get(mail.key, 0) + 1
                         if n < st.max_classify_retries:
@@ -513,6 +525,13 @@ class MailService:
             if d is None:
                 try:
                     d = await core.classify(st, m, self._post_json, self._provider_chat)
+                except core.ContentRefusal:
+                    action = "通知（未分类）" if st.on_content_refusal == "notify" else "忽略"
+                    lines.append(
+                        f"- {sanitize(m.subject, 50)} ← {sanitize(m.sender, 30)}："
+                        f"被模型内容审核拒绝，按设置{action}"
+                    )
+                    continue
                 except LLMError as e:
                     lines.append(f"- {sanitize(m.subject, 50)} ← {sanitize(m.sender, 30)}：AI 失败（{sanitize(str(e), 60)}）")
                     continue

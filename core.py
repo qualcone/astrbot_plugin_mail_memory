@@ -126,6 +126,11 @@ DEFAULT_VERIFICATION_KEYWORDS = [
     "OTP",
     "passcode",
     "sign-in code",
+    "認証コード",
+    "確認コード",
+    "ワンタイムパスワード",
+    "セキュリティコード",
+    "ログインコード",
 ]
 
 
@@ -271,6 +276,7 @@ class Settings:
     max_notify_per_round: int = 5
     notify_on_classify_failure: bool = True
     max_classify_retries: int = 3
+    on_content_refusal: str = "notify"  # notify | ignore
     write_to_history: bool = True
     hint_voice: str = "persona"  # persona | off | custom
     hint_voice_custom: str = ""
@@ -411,6 +417,9 @@ class Settings:
             max_notify_per_round=_as_int(no("max_notify_per_round", 5), 5, 1, 50),
             notify_on_classify_failure=_as_bool(no("notify_on_classify_failure", True), True),
             max_classify_retries=_as_int(no("max_classify_retries", 3), 3, 1, 20),
+            on_content_refusal=(
+                "ignore" if _as_str(no("on_content_refusal", "notify")) == "ignore" else "notify"
+            ),
             write_to_history=_as_bool(top("write_to_history", True), True),
             hint_voice=voice_mode,
             hint_voice_custom=sanitize(_as_str(no("hint_voice_custom", "")), 300),
@@ -552,6 +561,9 @@ def decode_mime_header(raw: Any) -> str:
     out = []
     for chunk, charset in parts:
         if isinstance(chunk, bytes):
+            if charset and charset.lower().replace("_", "-") in _JIS_LABELS:
+                out.append(_decode_iso2022jp(chunk))
+                continue
             for cs in (charset, "utf-8", "gb18030"):
                 if not cs:
                     continue
@@ -565,6 +577,110 @@ def decode_mime_header(raw: Any) -> str:
         else:
             out.append(chunk)
     return "".join(out)
+
+
+_JIS_LABELS = {"iso-2022-jp", "iso2022-jp", "csiso2022jp", "iso-2022-jp-ms", "cp50220", "cp50221", "cp50222"}
+_JIS_ESC = re.compile(rb"\x1b(\$@|\$B|\$\(D|\(B|\(J|\(I)")
+
+
+def _decode_iso2022jp(data: bytes) -> str:
+    """ISO-2022-JP as Japanese mailers really send it (CP50220 / "ISO-2022-JP-MS").
+
+    The label says ISO-2022-JP, but Windows clients put NEC/IBM characters
+    (①, ㈱, ㌔ ...) inside it, which Python's strict codec turns into "�".
+    Re-map every JIS X 0208 pair to Shift_JIS and decode as CP932 instead.
+    """
+    try:
+        return data.decode("iso-2022-jp")
+    except (UnicodeError, LookupError):
+        pass
+    out = bytearray()
+    mode = b"(B"
+    pos = 0
+    for m in list(_JIS_ESC.finditer(data)) + [None]:
+        end = m.start() if m else len(data)
+        seg = data[pos:end]
+        if mode in (b"$@", b"$B"):
+            for i in range(0, len(seg) - 1, 2):
+                j1, j2 = seg[i], seg[i + 1]
+                if not (0x21 <= j1 <= 0x7E and 0x21 <= j2 <= 0x7E):
+                    out += b"?"
+                    continue
+                s1 = (j1 + 1) // 2 + (0x70 if j1 <= 0x5E else 0xB0)
+                if j1 % 2:
+                    s2 = j2 + 0x1F
+                    if s2 >= 0x7F:
+                        s2 += 1
+                else:
+                    s2 = j2 + 0x7E
+                out += bytes((s1, s2))
+        elif mode == b"$(D":  # JIS X 0212: no CP932 equivalent
+            out += b"?" * (len(seg) // 2)
+        elif mode == b"(I":  # half-width katakana
+            out += bytes(b + 0x80 if 0x21 <= b <= 0x5F else b for b in seg)
+        else:
+            out += seg
+        if m:
+            mode = m.group(1)
+            pos = m.end()
+    return out.decode("cp932", errors="replace")
+
+
+def _has_kana(s: str) -> bool:
+    return any("぀" <= c <= "ヿ" for c in s)
+
+
+def _decode_raw_header(data: bytes) -> str:
+    """A header that skipped RFC 2047 and carries raw 8-bit (or JIS) bytes."""
+    if b"\x1b" in data:
+        return _decode_iso2022jp(data)
+    try:
+        return data.decode("utf-8")
+    except UnicodeError:
+        pass
+    found: dict[str, str] = {}
+    for cs in ("cp932", "gb18030"):
+        try:
+            found[cs] = data.decode(cs)
+        except UnicodeError:
+            pass
+    jp, cn = found.get("cp932"), found.get("gb18030")
+    if jp is not None and cn is not None:
+        # Both decode: Japanese text has kana and no half-width katakana; GBK bytes read as
+        # CP932 tend to produce exactly those half-width katakana.
+        half = any("｡" <= c <= "ﾟ" for c in jp)
+        return jp if _has_kana(jp) and not half else cn
+    if jp is not None or cn is not None:
+        return jp if jp is not None else cn  # type: ignore[return-value]
+    return data.decode("utf-8", errors="replace")
+
+
+_ENCODED_WORD = re.compile(r"(=\?[^?\s]+\?[bBqQ]\?[^?\s]*\?=)(?:\s+(?==\?[^?\s]+\?[bBqQ]\?))?")
+
+
+def _raw_header_bytes(raw: bytes, name: str) -> bytes | None:
+    """The (unfolded) value of one header, exactly as the server sent the bytes."""
+    head = re.split(rb"\r?\n\r?\n", raw, maxsplit=1)[0]
+    head = re.sub(rb"\r?\n(?=[ \t])", b"", head)
+    want = name.lower().encode()
+    for line in head.split(b"\n"):
+        key, sep, value = line.rstrip(b"\r").partition(b":")
+        if sep and key.strip().lower() == want:
+            return value.strip()
+    return None
+
+
+def header_text(raw: bytes, name: str) -> str:
+    """Decoded header value: RFC 2047 words, raw UTF-8 / Shift_JIS / GBK, raw ISO-2022-JP."""
+    value = _raw_header_bytes(raw, name)
+    if value is None:
+        return ""
+    if value.isascii() and b"\x1b" not in value:
+        return decode_mime_header(value.decode("ascii"))
+    text = _decode_raw_header(value)
+    if "=?" in text:  # raw text mixed with encoded words: decode those one run at a time
+        text = _ENCODED_WORD.sub(lambda m: decode_mime_header(m.group(1)), text)
+    return text
 
 
 class _TextExtractor(HTMLParser):
@@ -736,13 +852,12 @@ def _fetch_one(imap: imaplib.IMAP4, uid: int, scope: str) -> bytes | None:
 
 
 def _build_mail(folder: str, uid: int, raw: bytes, scope: str, preview_len: int) -> Mail:
-    msg = email.message_from_bytes(raw)
     mail = Mail(
         folder=folder,
         uid=uid,
-        sender=decode_mime_header(msg.get("From", "")),
-        subject=decode_mime_header(msg.get("Subject", "")),
-        date=decode_mime_header(msg.get("Date", "")),
+        sender=header_text(raw, "From"),
+        subject=header_text(raw, "Subject"),
+        date=header_text(raw, "Date"),
     )
     if scope == SCOPE_SUBJECT_AND_PREVIEW:
         mail.preview = extract_preview(raw, preview_len)
@@ -1006,7 +1121,7 @@ def _subject_of(imap: imaplib.IMAP4, uid: int) -> str:
     raw = _fetch_one(imap, uid, SCOPE_SUBJECT_ONLY)
     if raw is None:
         return ""
-    return decode_mime_header(email.message_from_bytes(raw).get("Subject", ""))
+    return header_text(raw, "Subject")
 
 
 # --------------------------------------------------------------------------- #
@@ -1063,7 +1178,7 @@ def looks_like_verification(subject: str, keywords: list[str]) -> bool:
     if re.search(r"取件|取货|提货|自提|pick.?up", low):
         return False  # parcel pickup codes are exactly what the parcel scenario is for
     if re.search(r"(?<!\d)\d{4,8}(?!\d)", subject) and (
-        "code" in low or "码" in subject
+        "code" in low or "码" in subject or "コード" in subject
     ):
         return True
     return False
@@ -1090,6 +1205,23 @@ class LLMError(Exception):
     pass
 
 
+class ContentRefusal(LLMError):
+    """The model service's content moderation refused this mail. Retrying will not help."""
+
+
+# How providers say "blocked by moderation": DeepSeek "Content Exists Risk", OpenAI / Azure
+# "content_filter" / "content_policy", Qwen "data_inspection_failed", Zhipu code 1301, ...
+_REFUSAL_RE = re.compile(
+    r"content.?exists.?risk|content.?filter|content.?policy|content.?management|"
+    r"data.?inspection.?failed|inappropriate|safety|\b1301\b|敏感|不安全|违规|审核",
+    re.IGNORECASE,
+)
+
+
+def is_content_refusal(text: str) -> bool:
+    return bool(_REFUSAL_RE.search(text or ""))
+
+
 PostJson = Callable[[str, dict, dict, int], Awaitable[dict]]
 
 
@@ -1114,6 +1246,7 @@ def build_messages(st: Settings, mail: Mail) -> list[dict]:
         "你是邮件分类器。根据下面“邮件数据”里的发件人和标题（可能还有开头片段），"
         "判断这封邮件是否属于用户关心的主题。\n\n"
         f"用户关心的主题：{st.topic_description}\n"
+        "邮件可能是中文、日文、英文或其他语言，按含义判断，不要因为语言不同就判为无关。\n"
         f"相关邮件的类别只能从这些里选：{cats}\n"
         f"如果是验证码、登录码类邮件，category 填 \"{BUILTIN_VERIFICATION}\"，relevant 填 false。\n"
         f"如果与主题无关，category 填 \"{BUILTIN_IRRELEVANT}\"，relevant 填 false。\n\n"
@@ -1172,8 +1305,7 @@ def parse_verdict(content: str, st: Settings) -> Decision:
         return Decision(
             "notify", category, sanitize(hint, st.hint_max_chars, strip_urls=True), "ai"
         )
-    if category != BUILTIN_IRRELEVANT and category not in st.categories:
-        raise LLMError("category not in whitelist")
+    # "Not relevant" is a safe answer whatever label the model put on it.
     return Decision("ignore", category, reason="ai-irrelevant")
 
 
@@ -1212,13 +1344,24 @@ async def _request_standalone(
             data = await post(url, headers, {**payload, **optional}, st.request_timeout_seconds)
         except LLMError as e:
             # Providers that do not know an optional parameter answer 400: retry once without.
-            if optional and str(e).startswith("HTTP 400"):
+            if optional and str(e).startswith("HTTP 400") and not is_content_refusal(str(e)):
                 data = await post(url, headers, payload, st.request_timeout_seconds)
             else:
                 raise
-        return data["choices"][0]["message"]["content"]
+        choice = data["choices"][0]
+        content = choice["message"].get("content")
+        if choice.get("finish_reason") == "content_filter" or (
+            not content and is_content_refusal(str(choice.get("finish_reason") or ""))
+        ):
+            raise ContentRefusal(f"finish_reason={choice.get('finish_reason')}")
+        return content
+    except ContentRefusal as e:
+        raise ContentRefusal(redact(str(e), st.secrets())) from None
     except LLMError as e:
-        raise LLMError(redact(str(e), st.secrets())) from None
+        msg = redact(str(e), st.secrets())
+        if str(e).startswith("HTTP 4") and is_content_refusal(str(e)):
+            raise ContentRefusal(msg) from None
+        raise LLMError(msg) from None
     except asyncio.CancelledError:
         raise
     except Exception as e:  # network, timeout, malformed envelope
@@ -1244,7 +1387,8 @@ async def _chat(
                 st.astrbot_provider, messages[0]["content"], messages[1]["content"]
             )
         except LLMError as e:
-            raise LLMError(redact(str(e), st.secrets())) from None
+            msg = redact(str(e), st.secrets())
+            raise (ContentRefusal(msg) if is_content_refusal(str(e)) else LLMError(msg)) from None
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -1380,7 +1524,12 @@ def format_mail(mail: Mail, d: Decision, st: Settings, tz: str = "Asia/Shanghai"
     when = format_mail_time(mail.date, tz)
     if when:
         lines.append(f"时间：{when}")
-    hint = "AI 判断失败，请自行查看" if unclassified else d.hint
+    if d.reason == "ai-refused":
+        hint = "模型因内容审核拒绝判断，请自行查看"
+    elif unclassified:
+        hint = "AI 判断失败，请自行查看"
+    else:
+        hint = d.hint
     if hint:
         lines.append(f"提示：{hint}")
     if mail.preview and st.content_scope == SCOPE_SUBJECT_AND_PREVIEW:
